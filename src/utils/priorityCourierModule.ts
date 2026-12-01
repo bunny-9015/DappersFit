@@ -30,7 +30,7 @@
  *    - At each tier, check serviceability for delivery pincode.
  *    - If several serviceable couriers match the same tier, sort by lowest rate (cheapest first).
  *    - Attempt AWB with highest-priority partner. If unserviceable or AWB fails, fall to next tier.
- *    - If all tiers exhausted, fall back to Shiprocket automatic best-courier assignment.
+ *    - Do NOT book any courier outside the configured priority tiers; if all tiers are exhausted or unavailable, stop and report "There is no courier to book."
  */
 
 export type OrderType = 'Standard' | 'Exception';
@@ -423,27 +423,8 @@ export function selectPriorityCourierPlan(
     }
   }
 
-  // Strict Rule 3.B: For Exception Orders, do not add air/express options unless explicitly configured and approved.
-  // Air/express couriers must never be attempted before surface tiers have been exhausted.
-  // If all configured surface tiers are exhausted, the booking falls directly to Shiprocket Auto-Assign.
-
-  // Fallback for Standard orders if no tier matched
-  if (candidates.length === 0 && serviceableCouriersList && serviceableCouriersList.length > 0) {
-    auditLogs.push(`[Priority Selection] Predefined tiers produced 0 matches. Adding ${serviceableCouriersList.length} serviceable couriers sorted by lowest rate.`);
-    const sortedAll = [...serviceableCouriersList].sort((a, b) => Number(a.rate || 0) - Number(b.rate || 0));
-    for (let i = 0; i < sortedAll.length; i++) {
-      const c = sortedAll[i];
-      const isSurface = normalizeCourierName(c).includes('surface') || normalizeCourierName(c).includes('ground');
-      candidates.push({
-        ...c,
-        tierId: 'SERVICEABLE_RATE_FALLBACK',
-        tierName: 'Serviceable Rate Fallback',
-        tierRank: 90 + i,
-        orderType,
-        isSurface
-      });
-    }
-  }
+  // Strict Rule: Never add or book any courier outside the configured priority tiers.
+  // If no priority tier matched, candidates remains empty so the caller reports "There is no courier to book."
 
   return {
     orderType,
@@ -572,10 +553,10 @@ export interface PriorityBookingExecutionResult {
 }
 
 /**
- * Executes priority courier booking by attempting AWB assignment across the prioritized candidates.
+ * Executes priority courier booking by attempting AWB assignment strictly across the prioritized candidates.
  * - Tries candidates in strict sequence.
  * - If a courier fails (e.g. limit constraints or wallet balance), logs and moves to next tier.
- * - If all candidates fail, falls back to Shiprocket's automatic best-courier assignment.
+ * - Never books any courier outside the configured priority list; if all candidates fail, reports "There is no courier to book."
  */
 export async function executePriorityAwbAssignment(
   params: ExecutePriorityBookingParams
@@ -644,38 +625,11 @@ export async function executePriorityAwbAssignment(
     }
   }
 
-  // 2. Fall back to Shiprocket Automatic Best-Courier Assignment if all tiers failed
+  // 2. Do NOT fall back to any courier outside the configured priority list
   if (!assignedAwb) {
-    const autoLog = `[Priority Booking Fallback] Order ${orderNumber}: All prioritized tiers exhausted. Triggering Shiprocket Automatic Best-Courier assignment...`;
-    logger(autoLog);
-    auditTrail.push(autoLog);
-
-    try {
-      const autoRes = await assignAwbFn(undefined); // undefined courierId triggers Shiprocket auto-assign
-
-      if (autoRes.success && autoRes.awbCode) {
-        assignedAwb = autoRes.awbCode;
-        assignedCourierName = autoRes.courierName || 'Shiprocket Auto-Assigned Partner';
-        assignedCourierId = autoRes.courierCompanyId || 'AUTO';
-        assignedTierName = 'Shiprocket Automatic Best-Courier Fallback';
-        assignedTierRank = 999;
-        isAutoAssigned = true;
-
-        const autoSuccess = `[Priority Booking Success] Order ${orderNumber}: Exhausted priority tiers. Successfully assigned via Shiprocket Auto-Assign: ${assignedCourierName} (AWB: ${assignedAwb}).`;
-        logger(autoSuccess);
-        auditTrail.push(autoSuccess);
-      } else {
-        lastError = autoRes.error || 'Automatic best-courier assignment returned empty AWB.';
-        const autoFail = `[Priority Booking Failure] Order ${orderNumber}: Shiprocket Auto-Assign also failed: "${lastError}".`;
-        logger(autoFail);
-        auditTrail.push(autoFail);
-      }
-    } catch (autoErr: any) {
-      lastError = autoErr.message || String(autoErr);
-      const autoFail = `[Priority Booking Failure] Order ${orderNumber}: Shiprocket Auto-Assign threw error: "${lastError}".`;
-      logger(autoFail);
-      auditTrail.push(autoFail);
-    }
+    const noCourierMsg = `[Priority Booking Stopped] Order ${orderNumber}: There is no courier to book (all configured priority couriers failed or are unavailable).`;
+    logger(noCourierMsg);
+    auditTrail.push(noCourierMsg);
   }
 
   if (assignedAwb) {
@@ -687,7 +641,7 @@ export async function executePriorityAwbAssignment(
       assignedTierName,
       assignedTierRank,
       orderType,
-      isAutoAssigned,
+      isAutoAssigned: false,
       rate: bookedRate,
       pickupLocationConfirmed,
       skippedTiers,
@@ -696,7 +650,7 @@ export async function executePriorityAwbAssignment(
   } else {
     return {
       success: false,
-      lastError,
+      lastError: lastError || 'There is no courier to book.',
       orderType,
       isAutoAssigned: false,
       pickupLocationConfirmed,

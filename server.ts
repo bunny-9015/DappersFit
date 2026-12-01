@@ -5025,7 +5025,7 @@ app.post('/api/shiprocket/order/priority-book', async (req, res) => {
       return res.status(400).json({
         success: false,
         status: 'pending',
-        error: `No serviceable courier partners could be found in Shiprocket for Pincode ${orderToBook.address.pincode} matching the priority sequence.`,
+        error: `There is no courier to book. None of the configured priority courier services are serviceable for Pincode ${orderToBook.address.pincode}.`,
         skippedTiers: priorityPlan.skippedTiers
       });
     }
@@ -5125,7 +5125,7 @@ app.post('/api/shiprocket/order/priority-book', async (req, res) => {
         }
       }
 
-      // Execute AWB assignment with priority fallback and auto-assign fallback
+      // Execute AWB assignment strictly across priority candidates (no booking outside priority list)
       const awbResult = await executePriorityAwbAssignment({
         order: orderToBook,
         shipmentId,
@@ -5165,11 +5165,11 @@ app.post('/api/shiprocket/order/priority-book', async (req, res) => {
           orderType: awbResult.orderType
         };
       } else {
-        const lastAwbError = awbResult.lastError || 'AWB assignment failed across all prioritized tiers.';
-        console.error('[Shiprocket Priority Booking Failed] All fallback sequence couriers AND Auto-Assign failed.');
+        const lastAwbError = awbResult.lastError || 'All configured priority couriers failed.';
+        console.error('[Shiprocket Priority Booking Stopped] There is no courier to book beyond the configured priority list.');
         try {
           await shiprocket.rawRequest('/orders/cancel', 'POST', headers, { ids: [Number(shiprocketId) || shiprocketId] });
-          console.log(`[Shiprocket] Successfully cancelled priority order ${shiprocketId} due to AWB fallback exhaustion.`);
+          console.log(`[Shiprocket] Successfully cancelled priority order ${shiprocketId} because no priority courier could be booked.`);
         } catch (cancelErr) {
           console.error(`[Shiprocket] Failed to cancel priority order ${shiprocketId}:`, cancelErr);
         }
@@ -5183,7 +5183,7 @@ app.post('/api/shiprocket/order/priority-book', async (req, res) => {
         if (isWalletError) {
           orderToBook.errorMessage = `Shiprocket Wallet Recharge Required: ${lastAwbError}. Please recharge your Shiprocket wallet (minimum ₹100 required) on shiprocket.in.`;
         } else {
-          orderToBook.errorMessage = `AWB Assignment Failed in Shiprocket: ${lastAwbError}`;
+          orderToBook.errorMessage = `There is no courier to book. (${lastAwbError})`;
         }
         orderToBook.shiprocketOrderId = undefined;
         orderToBook.shipmentId = undefined;
